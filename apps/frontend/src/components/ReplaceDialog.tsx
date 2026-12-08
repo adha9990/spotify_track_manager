@@ -45,14 +45,14 @@ export function ReplaceDialog({
   let audioCompared = 0;
   let belowThreshold = 0;
   for (const version of versions) {
-    const pair = scores.data?.get(version.track.id);
+    const pair = scores.data?.pairs.get(version.track.id);
     if (version.match === "isrc") {
       recommended.push({ ...version, score: 100, evidence: "isrc" });
     } else if (pair?.audioSimilarity != null) {
       audioCompared++;
       if (pair.similarity >= threshold) recommended.push({ ...version, score: pair.similarity, evidence: "audio" });
       else belowThreshold++;
-    } else if (!scoringPending) {
+    } else {
       needsListening.push({ ...version, score: pair?.similarity ?? null, evidence: "metadata" });
     }
   }
@@ -84,7 +84,13 @@ export function ReplaceDialog({
         <p className="rounded-md border border-stone-200 p-4 text-sm text-stone-600">找不到能核對為同一首歌的可播放版本。</p>
       )}
       {!results.isPending && scoringPending && (
-        <p role="status" className="py-2 text-sm text-stone-600">正在比對曲目向量…</p>
+        <p role="status" className="py-2 text-sm text-stone-600">正在比對歌曲的 CLAP 音訊向量…</p>
+      )}
+      {!scoringPending && (scores.isError || !!scores.data?.coverage.unavailable) && (
+        <div className="flex flex-wrap items-center gap-2 pb-2">
+          <p role="status" className="text-sm text-stone-600">部分音訊向量暫時無法取得。</p>
+          <Button size="sm" variant="outline" onClick={() => void scores.refetch()}>重試音訊比對</Button>
+        </div>
       )}
       {audioCompared > 0 && (
         <>
@@ -98,7 +104,7 @@ export function ReplaceDialog({
           <section>
             <h3 className="text-sm font-semibold">待試聽確認 · {needsListening.length} 首</h3>
             <p className="pb-2 text-xs text-stone-600">
-              {scores.isError ? "無法讀取本機音訊向量。" : "原曲與這些版本缺少可配對的音訊向量。"}
+              這些版本目前僅能依曲目資料核對。
             </p>
             <ReplacementList label="待試聽的替代版本" versions={needsListening} {...actions} />
           </section>
@@ -144,7 +150,7 @@ function ReplacementList({ label, versions, playing, replacing, onPlay, onReplac
                 {score !== null && <Badge tone={evidence === "metadata" ? "neutral" : "accent"}>
                   {evidence === "metadata" ? "曲目資料" : "相似度"} {score}%
                 </Badge>}
-                {evidence === "audio" && <Badge>Discogs Multi</Badge>}
+                {evidence === "audio" && <Badge>CLAP</Badge>}
                 <Badge>{matchLabels[match]}</Badge>
                 {saved && <Badge tone="accent">已收藏</Badge>}
               </div>

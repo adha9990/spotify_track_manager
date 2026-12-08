@@ -1,6 +1,12 @@
 import type { Track } from "@stm/shared";
 import { describe, expect, it } from "vitest";
-import { compareSongs, createTrackVector, groupSimilarPairs, lookupCachedVectors, type CachedRecording, type IndexedSong } from "./similar-tracks";
+import { compareSongs, createTrackVector, groupSimilarPairs, type IndexedSong } from "./similar-tracks";
+
+function audio(x: number, y: number) {
+  const vector = new Float32Array(512);
+  vector.set([x, y]);
+  return vector;
+}
 
 function song(id: string, name: string, changes: Partial<Track> = {}): IndexedSong {
   const track: Track = {
@@ -70,16 +76,13 @@ describe("similar songs for the whole source", () => {
     expect(pairs[0]?.hints).toContain("同藝人、歌名相近");
   });
 
-  it("matches independent cached audio vectors and does not compare a recording with the same cache entry", () => {
+  it("compares distinct track audio and does not borrow another edition's vector by title", () => {
     const seed = song("seed", "Original");
+    seed.audio = audio(1, 0);
     const copy = song("copy", "Original");
     const similar = song("audio", "Other language title", { artists: ["不同藝人"] });
-    const recordings: CachedRecording[] = [
-      { title: "Original", artist: "張懸", isrcs: [], durationMs: 180_000, vector: new Float32Array([1, 0]) },
-      { title: "Other language title", artist: "不同藝人", isrcs: [], durationMs: 180_000, vector: new Float32Array([0.98, Math.sqrt(1 - 0.98 ** 2)]) },
-    ];
-    const lookup = lookupCachedVectors(recordings);
-    const pairs = compareSongs([seed, copy, similar].map((entry) => ({ ...entry, audio: lookup(entry.vector) })));
+    similar.audio = audio(0.98, Math.sqrt(1 - 0.98 ** 2));
+    const pairs = compareSongs([seed, copy, similar]);
     expect(pairs.find(({ left, right }) => left === "seed" && right === "audio")).toMatchObject({ audioSimilarity: 98, similarity: 88.2 });
     expect(pairs.find(({ left, right }) => left === "seed" && right === "copy")).toMatchObject({ audioSimilarity: null, similarity: 96 });
   });
@@ -88,11 +91,8 @@ describe("similar songs for the whole source", () => {
     const isrc = "TWABC2000001";
     const first = song("first", "レイン", { isrc });
     const second = (code: string | null) => song("second", "レイン", { isrc: code });
-    const audio = (vector: number[]): CachedRecording => ({
-      title: "レイン", artist: "張懸", isrcs: [], durationMs: 180_000, vector: new Float32Array(vector),
-    });
-    const left = { ...first, audio: audio([1, 0]) };
-    const rightAudio = audio([0.8, 0.6]);
+    const left = { ...first, audio: audio(1, 0) };
+    const rightAudio = audio(0.8, 0.6);
     const scores = [null, "unknown", "TWABC2000002"].map((code) => {
       const right = second(code);
       return [
@@ -105,17 +105,8 @@ describe("similar songs for the whole source", () => {
       .toMatchObject({ similarity: 100, audioSimilarity: null, hints: ["ISRC 相同", "時長相同"] });
   });
 
-  it("matches distinct recordings with a shared ISRC by the nearest unambiguous duration", () => {
-    const isrc = "TWABC2000001";
-    const local: CachedRecording = {
-      title: "レイン", artist: "張懸", isrcs: [isrc], durationMs: 255_000, vector: new Float32Array([1, 0]),
-    };
-    const other = { ...local, durationMs: 256_000, vector: new Float32Array([0.8, 0.6]) };
-    const lookup = lookupCachedVectors([other, local]);
-    const short = song("short", "レイン", { isrc, durationMs: 255_000 });
-    const long = song("long", "レイン", { isrc, durationMs: 256_000 });
-    expect(lookup(short.vector)).toBe(local);
-    expect(lookup(long.vector)).toBe(other);
-    expect(lookup(song("tie", "レイン", { isrc, durationMs: 255_500 }).vector)).toBeUndefined();
+  it("keeps repeated occurrences of a single covered track as a metadata match", () => {
+    const repeated = { ...song("single", "同一首歌"), durationsMs: [180_000, 180_000], audio: audio(1, 0) };
+    expect(compareSongs([repeated])[0]).toMatchObject({ similarity: 100, audioSimilarity: null });
   });
 });

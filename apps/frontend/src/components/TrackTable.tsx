@@ -44,8 +44,9 @@ function HeaderCell({ col }: { col: (typeof COLUMNS)[number] }) {
   );
 }
 
-function Row({ track, canPlay, onPlay, onRemove }: {
+function Row({ track, canPlay, onPlay, onRemove, matchDetail }: {
   track: Track;
+  matchDetail?: string;
   canPlay: boolean;
   onPlay: () => void;
   onRemove: (target: TrackRemovalTarget) => void;
@@ -73,6 +74,7 @@ function Row({ track, canPlay, onPlay, onRemove }: {
           <span className="truncate font-medium">{track.name}</span>
           {!track.isPlayable && <Badge tone="warn">失效</Badge>}
         </div>
+        {matchDetail && <p className="truncate text-xs text-stone-600" title={matchDetail}>{matchDetail}</p>}
       </div>
       <div className="truncate text-stone-600">{track.artists.join(", ")}</div>
       <div className="truncate text-stone-500">{track.album}</div>
@@ -93,7 +95,7 @@ function Row({ track, canPlay, onPlay, onRemove }: {
   );
 }
 
-export function TrackTable({ tracks }: { tracks: Track[] }) {
+export function TrackTable({ tracks, evidence, loadingSearch }: { tracks: Track[]; evidence: ReadonlyMap<string, string>; loadingSearch: boolean }) {
   const parentRef = useRef<HTMLDivElement>(null);
   const [removal, setRemoval] = useState<TrackRemovalTarget | null>(null);
   const play = usePlayTrack();
@@ -120,7 +122,7 @@ export function TrackTable({ tracks }: { tracks: Track[] }) {
       {/* Virtualized body */}
       <div ref={parentRef} tabIndex={-1} className="min-h-0 flex-1 overflow-auto">
         {tracks.length === 0 ? (
-          <p className="p-10 text-center text-stone-400">沒有符合的歌曲</p>
+          <p className="p-10 text-center text-stone-500">{loadingSearch ? "正在搜尋，目前尚無符合的歌曲。" : "沒有符合的歌曲"}</p>
         ) : (
           <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
             {virtualizer.getVirtualItems().map((vi) => (
@@ -136,6 +138,7 @@ export function TrackTable({ tracks }: { tracks: Track[] }) {
               >
                 <Row
                   track={tracks[vi.index]!}
+                  matchDetail={evidence.get(tracks[vi.index]!.id)}
                   canPlay={play.canPlay && !play.isPending}
                   onPlay={() => play.mutate(tracks[vi.index]!.id, followingTracks(tracks, vi.index))}
                   onRemove={setRemoval}

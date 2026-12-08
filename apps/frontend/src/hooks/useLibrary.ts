@@ -54,9 +54,16 @@ export function useReplacementSearch(track: Track) {
 }
 
 export function useReplacementScores(track: TrackVectorSource, candidates: TrackVectorSource[], searchFinished: boolean) {
+  const client = useQueryClient();
+  const queryKey = ["replacement-scores", track, candidates] as const;
   return useQuery({
-    queryKey: ["replacement-scores", track, candidates],
-    queryFn: async () => (await import("../lib/song-vector-index")).scoreTrackCandidates(track, candidates),
+    queryKey,
+    queryFn: async ({ signal }) => {
+      const { scoreTrackCandidates } = await import("../lib/song-vector-index");
+      return scoreTrackCandidates(track, candidates, signal, snapshot => {
+        if (!signal.aborted) client.setQueryData(queryKey, snapshot);
+      });
+    },
     enabled: searchFinished && candidates.length > 0,
     retry: false,
   });

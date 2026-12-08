@@ -1,10 +1,17 @@
 import { randomUUID } from "node:crypto";
-import type { FastifyInstance, FastifyRequest } from "fastify";
-import { PlaybackCommandSchema, PlayTrackSchema, SpotifyIdSchema, WebPlaybackTokenSchema } from "@stm/shared";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { ClapAudioVectorRequestSchema, PlaybackCommandSchema, PlayTrackSchema, SemanticSearchModeSchema, SongSearchSourceSchema, SpotifyIdSchema, WebPlaybackTokenSchema } from "@stm/shared";
 import { z } from "zod";
 import type { HistoryStore } from "../ports/history-store";
+import type { HummingModelInstaller } from "../ports/humming";
+import type { AudioVectorLookup, SemanticSearch } from "../ports/semantic-search";
 import type { SpotifyGateway, SpotifyProfile } from "../ports/spotify-gateway";
+import type { HummingSearch } from "../services/humming-search";
 import type { LibraryService } from "../services/library-service";
+import type { TextSearch } from "../services/text-search";
+import { registerHummingRoutes } from "./humming-routes";
+import { registerModelRoute } from "./model-routes";
+import { registerTextSearchRoutes } from "./text-search-routes";
 
 // All HTTP routes for the desktop app's local backend. Bodies are validated with
 // Zod so a malformed request fails loudly with 400 instead of surfacing deep in a
@@ -16,17 +23,35 @@ export interface LibrarySession {
   library: LibraryService;
   history: HistoryStore;
   gateway: SpotifyGateway;
+  textSearch: TextSearch;
+  semantics: SemanticSearch;
+  dispose(): Promise<void>;
   webPlaybackToken: (() => Promise<string>) | null;
 }
 
 const IdsBody = z.object({ ids: z.array(SpotifyIdSchema).min(1) });
 const UndoBody = z.object({ batchId: z.string() });
+const semanticBody = z.object({ source: SongSearchSourceSchema, mode: SemanticSearchModeSchema, q: z.string().trim().min(1).max(200) }).strict();
 
 const now = () => new Date().toISOString();
+
+async function whileConnected<T>(reply: FastifyReply, run: (signal: AbortSignal) => Promise<T>) {
+  const controller = new AbortController();
+  const disconnect = () => { if (!reply.raw.writableEnded) controller.abort(); };
+  reply.raw.once("close", disconnect);
+  try {
+    return await run(controller.signal);
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+  } finally { reply.raw.off("close", disconnect); }
+}
 
 export async function registerRoutes(
   app: FastifyInstance,
   sessionFor: (request: FastifyRequest) => LibrarySession | null,
+  humming: HummingSearch,
+  models: Record<"humming" | "lyrics" | "music", HummingModelInstaller>,
+  audioVectors: AudioVectorLookup,
 ): Promise<void> {
   app.get("/health", async () => ({ ok: true }));
 
@@ -43,9 +68,38 @@ export async function registerRoutes(
     return session;
   }
 
+  await app.register(async (scope) => {
+    registerHummingRoutes(scope, (request) => requireSession(request).gateway, humming, models.humming, async (request) => {
+      const { tracks } = await requireSession(request).library.getLibrary(now());
+      return { entries: tracks.map((track, index) => ({ track, position: index + 1 })), skipped: 0 };
+    });
+  });
+  for (const id of ["lyrics", "music"] as const) registerModelRoute(app, id, models[id]);
+  registerTextSearchRoutes(app, (request) => requireSession(request).textSearch);
+  app.post("/api/song-search/audio-vectors", async (request, reply) => {
+    requireSession(request);
+    const input = ClapAudioVectorRequestSchema.safeParse(request.body);
+    if (!input.success) return reply.code(400).send({ error: "請選擇 1 至 100 首有效曲目。" });
+    return whileConnected(reply, signal => audioVectors([...new Set(input.data.ids)], signal));
+  });
+  app.post("/api/song-search/semantic", async (request, reply) => {
+    const { textSearch, semantics } = requireSession(request);
+    const input = semanticBody.safeParse(request.body);
+    if (!input.success) return reply.code(400).send({ error: "請選擇歌曲來源與搜尋方式，輸入 1 至 200 個字元。" });
+    return whileConnected(reply, async signal => {
+      const { source, mode, q } = input.data;
+      const tracks = await textSearch.members(source);
+      signal.throwIfAborted();
+      return semantics.search(tracks, q, mode, signal);
+    });
+  });
+
   app.get<{ Querystring: { refresh?: string } }>("/api/library", async (req) => {
-    const { library } = requireSession(req);
-    return library.getLibrary(now(), req.query.refresh === "1");
+    const { library, textSearch } = requireSession(req);
+    const refresh = req.query.refresh === "1";
+    const result = await library.getLibrary(now(), refresh);
+    if (refresh) textSearch.observeListing("library", result.tracks);
+    return result;
   });
 
   app.get("/api/playlists", async (req) => {
@@ -54,30 +108,34 @@ export async function registerRoutes(
   });
 
   app.get<{ Params: { id: string } }>("/api/playlists/:id/items", async (req, reply) => {
-    const { gateway } = requireSession(req);
+    const { gateway, textSearch } = requireSession(req);
     const id = SpotifyIdSchema.safeParse(req.params.id);
     if (!id.success) return reply.code(400).send({ error: "歌單 ID 格式錯誤" });
-    return gateway.fetchPlaylistEntries(id.data);
+    const contents = await gateway.fetchPlaylistEntries(id.data);
+    textSearch.observeListing("playlist:" + id.data, contents.entries.map(entry => entry.track));
+    return contents;
   });
 
   app.post("/api/tracks/delete", async (req, reply) => {
-    const { library, history, gateway } = requireSession(req);
+    const { library, history, gateway, textSearch } = requireSession(req);
     const parsed = IdsBody.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.message });
     const tracks = library.cachedTracks(parsed.data.ids);
     await gateway.removeSavedTracks(parsed.data.ids);
     library.applyLocalDelete(parsed.data.ids);
+    textSearch.invalidate("library");
     history.record("delete", parsed.data.ids, randomUUID(), now(), tracks);
     return { deleted: parsed.data.ids.length };
   });
 
   app.post("/api/tracks/add", async (req, reply) => {
-    const { library, history, gateway } = requireSession(req);
+    const { library, history, gateway, textSearch } = requireSession(req);
     const parsed = IdsBody.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.message });
     const tracks = library.cachedTracks(parsed.data.ids);
     await gateway.addSavedTracks(parsed.data.ids);
     library.invalidateLibrary(); // re-added tracks must reappear on next fetch
+    textSearch.invalidate("library");
     history.record("add", parsed.data.ids, randomUUID(), now(), tracks);
     return { added: parsed.data.ids.length };
   });
@@ -97,7 +155,7 @@ export async function registerRoutes(
   });
 
   app.post("/api/history/undo", async (req, reply) => {
-    const { library, history, gateway } = requireSession(req);
+    const { library, history, gateway, textSearch } = requireSession(req);
     const parsed = UndoBody.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: parsed.error.message });
 
@@ -113,6 +171,7 @@ export async function registerRoutes(
       return reply.code(502).send({ error: String(err) });
     }
     library.invalidateLibrary();
+    textSearch.invalidate("library");
     return { undone: reversal.trackIds.length };
   });
 

@@ -1,0 +1,11 @@
+# Melody catalog sources
+
+| Source | Pinned data and matching |
+| --- | --- |
+| [BiMMuDa](https://github.com/madelinehamilton/BiMMuDa/tree/d9b2222f723432ab1b6474cf059d9c9c1e1f73fe) | Madeline Hamilton, Ana Clemente, Edward Hall and Marcus Pearce, *The Billboard Melodic Music Dataset*, [TISMIR (2024)](https://doi.org/10.5334/tismir.168). The generated index retains Spotify track IDs from the per-song CSV with a corresponding full-song MIDI, plus credited titles and artists. |
+| [POP909](https://github.com/music-x-lab/POP909-Dataset/tree/d83e6edba6872a704f5d3b8b32f5cb540088dae6) | Ziyu Wang and coauthors, *POP909: A Pop-song Dataset for Music Arrangement Generation*, [ISMIR (2020)](https://zenodo.org/records/4245366). The index uses credited titles and artists from `index.xlsx`, including traditional and simplified spellings. Only the `MELODY` track is used. [Repository license](https://github.com/music-x-lab/POP909-Dataset/blob/d83e6edba6872a704f5d3b8b32f5cb540088dae6/LICENSE). |
+| [MusicBrainz](https://musicbrainz.org/doc/Work) | Verified languages in `catalog-languages.json` link to `https://musicbrainz.org/work/{work}` and, when available, `https://musicbrainz.org/recording/{recording}`. References with no verified language stay unknown. The artist URL relationships in `catalog-artist-ids.json` associate Spotify artist IDs with a catalog credit across display languages. Each entry records its MusicBrainz artist ID. [MusicBrainz data licences](https://musicbrainz.org/doc/About/Data_License). |
+
+The repository ships lookup metadata. The local research server retrieves a matched MIDI from its pinned repository and verifies the Git blob before caching it. Rights to the underlying compositions and transcriptions must be confirmed separately for redistribution or commercial deployment.
+
+To regenerate the lookup metadata, run `python -m pip install opencc-python-reimplemented==0.1.7` in a maintenance environment and then `python tools/humming-catalog/build_index.py`. To add or refresh independently verifiable language labels, run `python tools/humming-catalog/annotate_languages.py "周杰倫" "Ed Sheeran"`. The latter command uses the public MusicBrainz service with throttling and retains work and recording identifiers for review.

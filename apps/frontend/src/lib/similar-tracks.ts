@@ -1,6 +1,6 @@
 import type { Track } from "@stm/shared";
 import {
-  closeTrackDuration, durationToleranceMs, matchingReleaseMetadata, normalizeIsrc, normalizeTrackText,
+  closeTrackDuration, matchingReleaseMetadata, normalizeTrackText,
   sameAlbumTitle, samePrimaryArtist, stripReleaseAnnotation, stripVersion, trackMatchMetadata,
   type TrackMatchMetadata, type TrackMatchSource,
 } from "./track-metadata";
@@ -12,14 +12,6 @@ export interface SongEntry<Source extends TrackVectorSource = Track> {
   position?: number;
 }
 
-export interface CachedRecording {
-  title: string | null;
-  artist: string | null;
-  isrcs: string[];
-  durationMs: number;
-  vector: Float32Array;
-}
-
 export interface TrackVector extends TrackMatchMetadata {
   baseTitle: string;
   titleVector: Uint32Array;
@@ -29,7 +21,8 @@ export interface IndexedSong {
   id: string;
   durationsMs: number[];
   vector: TrackVector;
-  audio?: CachedRecording;
+  // undefined is unresolved, null is a confirmed absence in the current corpus.
+  audio?: Float32Array | null;
 }
 
 export interface SimilarPair {
@@ -86,54 +79,8 @@ function durationHint(a: number, b: number) {
   return difference === 0 ? "時長相同" : `時長相差 ${difference / 1000} 秒`;
 }
 
-function titleArtistKey(title: string, artist: string) {
-  return title && artist ? `title:${title}\0${artist}` : "";
-}
-
-function closestRecording(recordings: CachedRecording[], durationMs: number) {
-  if (durationMs <= 0) return;
-  let distance = Infinity;
-  let closest: CachedRecording | undefined;
-  for (const recording of recordings) {
-    const difference = Math.abs(durationMs - recording.durationMs);
-    if (difference > durationToleranceMs) continue;
-    if (difference < distance) {
-      distance = difference;
-      closest = recording;
-    } else if (difference === distance) {
-      closest = undefined;
-    }
-  }
-  return closest;
-}
-
-export function lookupCachedVectors(recordings: CachedRecording[]) {
-  const byKey = new Map<string, CachedRecording[]>();
-  for (const recording of recordings) {
-    const titleArtist = titleArtistKey(normalizeTrackText(recording.title ?? ""), normalizeTrackText(recording.artist ?? ""));
-    const codes = recording.isrcs.map(normalizeIsrc).filter(Boolean);
-    const keys = new Set([titleArtist, ...codes.map((code) => "isrc:" + code)].filter(Boolean));
-    for (const key of keys) {
-      const group = byKey.get(key);
-      if (group) group.push(recording);
-      else byKey.set(key, [recording]);
-    }
-  }
-  return ({ title, artist, durationMs, isrc }: TrackVector) => {
-    const exact = isrc ? byKey.get("isrc:" + isrc) ?? [] : [];
-    const sameCode = closestRecording(exact, durationMs);
-    if (sameCode) return sameCode;
-    const names = byKey.get(titleArtistKey(title, artist)) ?? [];
-    const matches = names.filter((recording) => {
-      const codes = recording.isrcs.map(normalizeIsrc).filter(Boolean);
-      return closeTrackDuration(durationMs, recording.durationMs) && (!isrc || codes.length === 0 || codes.includes(isrc));
-    });
-    return matches.length === 1 ? matches[0] : undefined;
-  };
-}
-
 function cosine(a: Float32Array, b: Float32Array) {
-  // The cached Discogs Multi vectors are L2-normalized after pooling.
+  // TalkPlay CLAP embeddings are L2-normalized at the API boundary.
   let value = 0;
   for (let i = 0; i < a.length; i++) value += a[i]! * b[i]!;
   return Math.max(0, Math.min(1, value));
@@ -146,10 +93,10 @@ export function compareSongPair(a: IndexedSong, b: IndexedSong, threshold = 0): 
   const sameIsrc = left.isrc !== "" && left.isrc === right.isrc;
   const sameArtist = samePrimaryArtist(left, right);
   const sameTitle = left.title !== "" && left.title === right.title;
-  // A cached copy cannot be the reference recording for both sides.
+  // A repeated occurrence of one Spotify track only supplies a single recording.
   const leftAudio = a.audio;
   const rightAudio = b.audio;
-  const hasAudioPair = leftAudio && rightAudio && leftAudio !== rightAudio;
+  const hasAudioPair = !sameTrack && leftAudio && rightAudio;
   if (!sameTrack && !sameIsrc && !sameArtist && !sameTitle && !hasAudioPair) return;
 
   const leftMs = sameTrack ? Math.min(...a.durationsMs) : left.durationMs;
@@ -194,7 +141,7 @@ export function compareSongPair(a: IndexedSong, b: IndexedSong, threshold = 0): 
   const durationRatio = knownDurations ? Math.min(leftMs, rightMs) / Math.max(leftMs, rightMs) : 1;
   const ceiling = sameTrack && knownDurations && leftMs === rightMs ? 100 : 99.9;
   const weight = hasAudioPair ? audioWeight : 0;
-  const audio = hasAudioPair ? 100 * cosine(leftAudio.vector, rightAudio.vector) : null;
+  const audio = hasAudioPair ? 100 * cosine(leftAudio, rightAudio) : null;
   const combined = weight * (audio ?? 0) + (1 - weight) * metadata;
   const similarity = Math.min(ceiling, Math.round(combined * durationRatio * 10) / 10);
   if (similarity < threshold) return;

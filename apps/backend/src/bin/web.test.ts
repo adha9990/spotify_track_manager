@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import cookie from "@fastify/cookie";
+import { CLAP_AUDIO_REVISION, CLAP_AUDIO_SPACE } from "@stm/shared";
 import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
 import { History } from "../adapters/db/history";
@@ -10,6 +11,7 @@ import { registerAuthRoutes } from "../http/auth-routes";
 import { registerRoutes } from "../http/routes";
 import type { SpotifyGateway } from "../ports/spotify-gateway";
 import { createLibraryService } from "../services/library-service";
+import { createTextSearch } from "../services/text-search";
 
 describe("local web app", () => {
   it("authorizes the browser session and serves playlist entries in their original order", async () => {
@@ -43,10 +45,22 @@ describe("local web app", () => {
       getPlayback: async () => null,
       controlPlayback: vi.fn(),
     };
-    const connect = vi.fn(async (_code: string, _verifier: string) => ({
-      profile, gateway, history, library: createLibraryService(gateway),
-      webPlaybackToken: async () => "test-access",
+    const dispose = vi.fn();
+    const semanticSearch = vi.fn(async () => ({
+      lyrics: { installed: false, coveredTracks: 0, results: [] },
+      music: { installed: false, coveredTracks: 0, results: [] },
     }));
+    const connect = vi.fn(async (_code: string, _verifier: string) => {
+      const library = createLibraryService(gateway);
+      const textSearch = createTextSearch({
+        states: tracks => new Map(tracks.map(track => [track.id, "indexed"])),
+        ensure: async () => "indexed",
+        search: tracks => tracks.map(track => ({ trackId: track.id, snippet: "一段歌詞" })),
+      }, async source => source === "library" ? (await library.getLibrary("now")).tracks
+        : (await gateway.fetchPlaylistEntries(source.slice("playlist:".length))).entries.map(entry => entry.track));
+      return { profile, gateway, history, library, textSearch, semantics: { search: semanticSearch, close: vi.fn() }, webPlaybackToken: async () => "test-access",
+        async dispose() { await textSearch.close(); dispose(); } };
+    });
     const oauth = { clientId: "test-app", redirectUri: "http://127.0.0.1:8888/callback" };
 
     try {
@@ -55,13 +69,25 @@ describe("local web app", () => {
         authorizationUrl: (state, challenge) => createAuthorizationUrl(oauth, state, challenge),
         connect,
       });
-      await registerRoutes(app, sessionFor);
+      const model = { status: vi.fn(), install: vi.fn() };
+      const audioVectors = vi.fn(async (ids: readonly string[]) => ({
+        space: CLAP_AUDIO_SPACE as typeof CLAP_AUDIO_SPACE, revision: CLAP_AUDIO_REVISION as typeof CLAP_AUDIO_REVISION,
+        vectors: [], missingIds: ids.slice(), pendingIds: [], unavailableIds: [], retryAfterMs: 0,
+      }));
+      await registerRoutes(app, sessionFor, { coverage: vi.fn(), search: vi.fn() }, { humming: model, lyrics: model, music: model }, audioVectors);
 
       const before = await app.inject("/api/playlists");
       expect(before.statusCode).toBe(401);
+      const vectorPath = "/api/song-search/audio-vectors";
+      expect((await app.inject({ method: "POST", url: vectorPath, payload: { ids: ["candidate"] } })).statusCode).toBe(401);
+      expect(audioVectors).not.toHaveBeenCalled();
       expect((await app.inject("/api/playback")).statusCode).toBe(401);
       expect((await app.inject({ method: "POST", url: "/api/playback" })).statusCode).toBe(401);
       expect((await app.inject({ method: "POST", url: "/api/playback/token" })).statusCode).toBe(401);
+      expect((await app.inject({ method: "POST", url: "/api/song-search/query",
+        payload: { source: "library", q: "歌詞" } })).statusCode).toBe(401);
+      expect((await app.inject({ method: "POST", url: "/api/song-search/semantic",
+        payload: { source: "library", q: "鼓聲", mode: "music" } })).statusCode).toBe(401);
       const login = await app.inject("/api/auth/login");
       expect(login.statusCode).toBe(302);
       expect(login.headers.location).toBeDefined();
@@ -99,6 +125,30 @@ describe("local web app", () => {
       expect((await app.inject({ url: "/api/status", headers })).json()).toEqual({
         connected: true, user: "Tester", product: null,
       });
+      const startIndex = await app.inject({ method: "POST", url: "/api/song-search/index", headers,
+        payload: { source: "playlist:playlist" } });
+      expect(startIndex.json()).toMatchObject({ totalTracks: 5, indexedTracks: 5, running: false });
+      expect((await app.inject({ url: "/api/song-search/index?source=playlist:playlist", headers })).json())
+        .toEqual(startIndex.json());
+      const text = (payload: Record<string, unknown>) => app.inject({
+        method: "POST", url: "/api/song-search/query", headers, payload,
+      });
+      expect((await text({ source: "library", q: "歌詞" })).json().results).toEqual([{ trackId: "saved", snippet: "一段歌詞" }]);
+      expect((await text({ source: "playlist:playlist", q: "歌詞" })).json().results.map((hit: { trackId: string }) => hit.trackId))
+        .toEqual(["a", "b", "c", "d", "e"]);
+      expect((await text({ source: "playlist:", q: "歌詞" })).statusCode).toBe(400);
+      const loadVectors = (ids: string[]) => app.inject({ method: "POST", url: vectorPath, headers, payload: { ids } });
+      expect((await loadVectors(Array(101).fill("saved"))).statusCode).toBe(400);
+      expect((await loadVectors(["saved", "candidate", "candidate"])).json().missingIds).toEqual(["saved", "candidate"]);
+      expect(audioVectors).toHaveBeenCalledWith(["saved", "candidate"], expect.any(AbortSignal));
+      expect(model.install).not.toHaveBeenCalled();
+      const semanticRequest = (payload: Record<string, unknown>) => app.inject({
+        method: "POST", url: "/api/song-search/semantic", headers, payload,
+      });
+      expect((await semanticRequest({ source: "library", q: "鼓聲", mode: "music", ids: ["extra"] })).statusCode).toBe(400);
+      expect((await semanticRequest({ source: "library", q: "鼓聲", mode: "music" })).statusCode).toBe(200);
+      expect(semanticSearch).toHaveBeenCalledWith([expect.objectContaining({ id: "saved" })], "鼓聲", "music", expect.any(AbortSignal));
+      expect((await text({ source: "library", q: " ", ids: ["outside"] })).statusCode).toBe(400);
       expect((await app.inject({ url: "/api/playlists", headers })).json().playlists[0].name).toBe("KTV");
       expect((await app.inject({ url: "/api/playback", headers })).json()).toEqual({ playback: null });
       const tokenRequest = (site: string) => app.inject({
@@ -171,6 +221,8 @@ describe("local web app", () => {
       expect(gateway.fetchTrackDetails).toHaveBeenCalledTimes(1);
 
       await app.inject({ method: "POST", url: "/api/auth/logout", headers });
+      expect(dispose).toHaveBeenCalledOnce();
+      expect((await text({ source: "library", q: "歌詞" })).statusCode).toBe(401);
       const loggedOut = await app.inject({ url: "/api/playlists", headers });
       expect(loggedOut.statusCode).toBe(401);
       expect((await tokenRequest("same-origin")).statusCode).toBe(401);

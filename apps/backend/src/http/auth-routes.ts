@@ -29,6 +29,12 @@ export function registerAuthRoutes(app: FastifyInstance, { authorizationUrl, con
   let pending: LoginAttempt | null = null;
   let generation = 0;
   let active: { id: string; session: LibrarySession } | null = null;
+  app.addHook("onClose", async () => {
+    generation++;
+    const current = active;
+    active = null;
+    await current?.session.dispose();
+  });
 
   app.get("/api/auth/login", async (request, reply) => {
     if (request.headers["sec-fetch-site"] === "cross-site") {
@@ -62,9 +68,15 @@ export function registerAuthRoutes(app: FastifyInstance, { authorizationUrl, con
 
     try {
       const session = await connect(query.data.code, attempt.verifier);
-      if (attemptGeneration !== generation) return reply.redirect("/");
+      if (attemptGeneration !== generation) {
+        await session.dispose();
+        return reply.redirect("/");
+      }
       const id = randomBytes(32).toString("base64url");
+      const previous = active;
       active = { id, session };
+      await previous?.session.dispose();
+      if (active?.id !== id) return reply.redirect("/");
       return reply.setCookie(SESSION_COOKIE, id, { ...CookieOptions, path: "/" }).redirect("/");
     } catch (error) {
       request.log.warn({ err: error }, "Spotify sign-in failed");
@@ -76,7 +88,9 @@ export function registerAuthRoutes(app: FastifyInstance, { authorizationUrl, con
     if (active && request.cookies[SESSION_COOKIE] === active.id) {
       generation++;
       pending = null;
+      const previous = active;
       active = null;
+      await previous.session.dispose();
     }
     return reply.clearCookie(SESSION_COOKIE, { path: "/" }).send({ ok: true });
   });

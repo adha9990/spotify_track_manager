@@ -6,9 +6,13 @@ import { formatDuration } from "../lib/format";
 import { Button, Icon } from "./primitives";
 import { SimilarSongsSearch } from "./SimilarSongsSearch";
 
-export function PlaylistView({ playlist, contents }: {
+export function PlaylistView({ playlist, contents, visible, searching, loadingSearch, evidence }: {
   playlist: PlaylistSummary;
   contents: UseQueryResult<PlaylistContents>;
+  visible: PlaylistEntry[];
+  searching: boolean;
+  loadingSearch: boolean;
+  evidence: ReadonlyMap<string, string>;
 }) {
   const play = usePlayTrack();
   const captionId = useId();
@@ -28,7 +32,7 @@ export function PlaylistView({ playlist, contents }: {
     <section aria-label={playlist.name} className="flex min-h-0 flex-1 flex-col gap-3 pt-4">
       <div className="flex flex-wrap items-center gap-3">
         <p role="status" className="text-sm text-stone-600">
-          {entries.length} 首歌曲{skipped > 0 && ` · 略過 ${skipped} 筆非曲目或無法取得的項目`}
+          {searching ? `找到 ${visible.length} / ${entries.length} 首歌曲` : `${entries.length} 首歌曲`}{skipped > 0 && ` · 略過 ${skipped} 筆非曲目或無法取得的項目`}
         </p>
         <Button size="sm" variant="ghost" disabled={contents.isFetching} onClick={() => void contents.refetch()}>
           重新整理
@@ -43,9 +47,9 @@ export function PlaylistView({ playlist, contents }: {
           在 Spotify 開啟歌單
         </a>
       </div>
-      {entries.length === 0 ? (
+      {visible.length === 0 ? (
         <p className="rounded-lg border border-stone-200 bg-white/60 p-8 text-center text-stone-600">
-          這張歌單沒有可顯示的歌曲。
+          {entries.length === 0 ? "這張歌單沒有可顯示的歌曲。" : loadingSearch ? "正在搜尋，目前尚無符合的歌曲。" : "沒有符合的歌曲。"}
         </p>
       ) : (
         <div
@@ -66,10 +70,11 @@ export function PlaylistView({ playlist, contents }: {
               </tr>
             </thead>
             <tbody>
-              {entries.map((entry) => (
+              {visible.map((entry) => (
                 <EntryRow
                   key={entry.position}
                   entry={entry}
+                  matchDetail={evidence.get(entry.track.id)}
                   canPlay={play.canPlay && !play.isPending}
                   onPlay={() => play.mutate(entry.track.id, {
                     type: "playlist", playlistId: playlist.id, position: entry.position,
@@ -84,8 +89,9 @@ export function PlaylistView({ playlist, contents }: {
   );
 }
 
-function EntryRow({ entry: { position, track }, canPlay, onPlay }: {
+function EntryRow({ entry: { position, track }, canPlay, onPlay, matchDetail }: {
   entry: PlaylistEntry;
+  matchDetail?: string;
   canPlay: boolean;
   onPlay: () => void;
 }) {
@@ -110,6 +116,7 @@ function EntryRow({ entry: { position, track }, canPlay, onPlay }: {
             {track.name || "未命名曲目"}
           </a>
         </div>
+        {matchDetail && <p className="mt-1 max-w-lg text-xs font-normal text-stone-600">{matchDetail}</p>}
       </td>
       <td className={cell}>{track.artists.join(", ")}</td>
       <td className={cell}>{track.album}</td>

@@ -4,6 +4,7 @@ import { usePlayTrack } from "../hooks/usePlayback";
 import { formatDuration } from "../lib/format";
 import type { SimilarGroup, SimilarPair, SongEntry } from "../lib/similar-tracks";
 import type { SimilarityCommand, SimilarityResponse } from "../lib/similarity.worker";
+import type { IndexCoverage } from "../lib/song-vector-index";
 import { Dialog } from "./Dialog";
 import { Badge, Button, Icon } from "./primitives";
 import { SimilarityThreshold } from "./SimilarityThreshold";
@@ -34,7 +35,8 @@ export function SimilarSongsSearch({
   const [status, setStatus] = useState<{ entries: SongEntry[]; response: SimilarityResponse } | null>(null);
   const [coverage, setCoverage] = useState<{
     entries: SongEntry[];
-    response: Extract<SimilarityResponse, { kind: "indexed" }>;
+    counts: IndexCoverage;
+    revision: number;
   } | null>(null);
   const [draft, setDraft] = useState(String(defaultThreshold));
   const [request, setRequest] = useState({ threshold: defaultThreshold });
@@ -57,8 +59,14 @@ export function SimilarSongsSearch({
     }
     workerRef.current = worker;
     worker.onmessage = ({ data }: MessageEvent<SimilarityResponse>) => {
-      if (data.kind === "indexed") setCoverage({ entries, response: data });
-      setStatus({ entries, response: data });
+      if (data.kind === "indexed" || data.kind === "coverage") {
+        setCoverage(previous => ({
+          entries, counts: data.coverage,
+          revision: (previous?.entries === entries ? previous.revision : 0) + Number(data.kind === "indexed"),
+        }));
+      } else {
+        setStatus({ entries, response: data });
+      }
     };
     worker.onerror = fail;
     worker.onmessageerror = fail;
@@ -73,13 +81,22 @@ export function SimilarSongsSearch({
     };
   }, [entries, attempt]);
 
-  const ready = coverage?.entries === entries ? coverage.response.coverage : null;
+  const currentIndex = coverage?.entries === entries ? coverage : null;
+  const ready = currentIndex?.counts;
+  const revision = currentIndex?.revision ?? 0;
+  const indexed = revision > 0;
   useEffect(() => {
-    if (!open || !ready) return;
-    setStatus(null);
+    if (!open || !revision) return;
     const command: SimilarityCommand = { kind: "query", threshold: request.threshold };
     workerRef.current?.postMessage(command);
-  }, [open, ready, request]);
+  }, [open, revision, request]);
+
+  useEffect(() => {
+    if (!open || !indexed) return;
+    const worker = workerRef.current;
+    worker?.postMessage({ kind: "audio" } satisfies SimilarityCommand);
+    return () => worker?.postMessage({ kind: "cancel-audio" } satisfies SimilarityCommand);
+  }, [open, indexed, entries]);
 
   const entryById = useMemo(() => {
     const map = new Map<string, SongEntry[]>();
@@ -118,7 +135,7 @@ export function SimilarSongsSearch({
         }}
       >
         <Icon name="search" className="h-3.5 w-3.5" />
-        尋找相似歌曲
+        比對相似歌曲
       </Button>
       <Dialog
         open={open}
@@ -133,10 +150,16 @@ export function SimilarSongsSearch({
         width="max-w-2xl"
       >
         {ready && (
-          <p className="mb-3 text-sm text-stone-600" aria-live="polite">
-            曲目資料向量 {ready.indexed} 首 · Discogs Multi 音訊向量 {ready.audio} 首
-            {ready.reused > 0 && ` · 沿用 ${ready.reused} 首曲目向量`}
-          </p>
+          <div className="mb-3 flex flex-wrap items-center gap-2 text-sm text-stone-600">
+            <p role="status">
+              曲目資料 {ready.indexed} 首 · CLAP 音訊向量 {ready.audio} 首
+              {!!ready.pending && ` · ${ready.pending} 首待查`}
+              {!!ready.missing && ` · ${ready.missing} 首未收錄`}
+              {!!ready.unavailable && ` · ${ready.unavailable} 首暫時無法取得`}
+            </p>
+            {!!ready.unavailable && <Button type="button" size="sm" variant="outline"
+              onClick={() => workerRef.current?.postMessage({ kind: "audio" } satisfies SimilarityCommand)}>重試音訊比對</Button>}
+          </div>
         )}
         <SimilarityThreshold
           value={draft}
@@ -335,7 +358,7 @@ function MatchEvidence({ pair }: { pair: SimilarPair }) {
     <div className="mt-1 flex flex-wrap gap-1">
       {pair.audioSimilarity === null
         ? <Badge>曲目資料</Badge>
-        : <Badge tone="accent">Discogs Multi ＋ 曲目資料</Badge>}
+        : <Badge tone="accent">CLAP ＋ 曲目資料</Badge>}
       {pair.hints.map((hint) => <Badge key={hint}>{hint}</Badge>)}
     </div>
   );

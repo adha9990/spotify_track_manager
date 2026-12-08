@@ -2,9 +2,8 @@ import "fake-indexeddb/auto";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createStore, delMany, setMany } from "idb-keyval";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PlaybackCommandSchema, PlayTrackSchema, type PlaybackCommand, type PlayTrackRequest, type Track } from "@stm/shared";
+import { CLAP_AUDIO_DIMENSIONS, CLAP_AUDIO_REVISION, CLAP_AUDIO_SPACE, ClapAudioVectorRequestSchema, PlaybackCommandSchema, PlayTrackSchema, type PlaybackCommand, type PlayTrackRequest, type Track } from "@stm/shared";
 import App from "../App";
 import { compareSongs, createTrackVector, groupSimilarPairs, type IndexedSong } from "../lib/similar-tracks";
 import type { SimilarityCommand, SimilarityResponse } from "../lib/similarity.worker";
@@ -312,7 +311,7 @@ it("requires confirmation for a single library track and removes the selection c
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /取消選取|刪除選取/ })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "重新整理" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "尋找相似歌曲" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "比對相似歌曲" })).toBeVisible();
     await user.click(remove);
 
     const confirmation = within(await screen.findByRole("dialog", { name: "從收藏刪除歌曲？" }));
@@ -351,7 +350,7 @@ class TestWorker {
       }
       this.indexed = [...tracks.values()];
       this.respond({ kind: "indexed", coverage: { indexed: this.indexed.length, reused: 0, audio: 0 } });
-    } else {
+    } else if (message.kind === "query") {
       this.respond({ kind: "results", groups: groupSimilarPairs(compareSongs(this.indexed), message.threshold), threshold: message.threshold });
     }
   }
@@ -366,6 +365,45 @@ class TestWorker {
 }
 
 describe("songs source selector", () => {
+  it("finds a lyric-only match at its original playlist positions and clears it when switching sources", async () => {
+    const song = { ...saved, id: "river", name: "背景音樂" };
+    const other = { ...saved, id: "forest", name: "另一首" };
+    const user = userEvent.setup();
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/api/status") return Response.json({ connected: true, user: "Tester", product: null });
+      if (path === "/api/library") return Response.json({ tracks: [other], fetchedAt: "2026-12-08T00:00:00Z" });
+      if (path === "/api/playlists") return Response.json({ playlists: [{ id: "night", name: "夜車", itemCount: 3 }] });
+      if (path === "/api/playlists/night/items") return Response.json({
+        entries: [song, other, song].map((track, i) => ({ track, position: i + 1 })), skipped: 0,
+      });
+      if (path === "/api/song-search/index") return Response.json({
+        totalTracks: 2, indexedTracks: 1, missingTracks: 1, unavailableTracks: 0, pendingTracks: 0, running: false,
+      });
+      if (path === "/api/song-search/query") {
+        const { source, q } = JSON.parse(String(init?.body));
+        return Response.json({ results: source === "playlist:night" && q === "月台"
+          ? [{ trackId: song.id, snippet: "最後一個月台" }] : [] });
+      }
+      return new Response(null, { status: 404 });
+    }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><App /></QueryClientProvider>);
+    const selector = await screen.findByLabelText("歌曲來源");
+    await screen.findByRole("option", { name: "夜車" });
+    await user.selectOptions(selector, "night");
+    const search = await screen.findByRole("search", { name: "在目前歌曲來源中搜尋" });
+    expect(within(search).getByRole("button", { name: "錄音找歌" })).toBeVisible();
+    const box = within(search).getByRole("searchbox", { name: "搜尋歌曲" });
+    await user.type(box, "月台");
+    expect(await screen.findAllByText("歌詞 · 最後一個月台")).toHaveLength(2);
+    const table = within(screen.getByRole("table", { name: "夜車的歌曲" }));
+    expect(table.getByRole("button", { name: "播放 背景音樂，第 3 首" })).toBeVisible();
+    expect(table.queryByRole("link", { name: other.name })).not.toBeInTheDocument();
+    await user.selectOptions(selector, "");
+    expect(screen.getByRole("searchbox")).toHaveValue("");
+    expect(screen.queryByText("歌詞 · 最後一個月台")).not.toBeInTheDocument();
+  });
+
   it("switches between saved tracks and playlist entries from the same tab", async () => {
     const track = { ...saved, id: "playlistTrack", name: "歌單歌曲" };
     const version = { ...track, id: "liveTrack", name: "歌單歌曲 (Live)", durationMs: 130_000 };
@@ -396,7 +434,7 @@ describe("songs source selector", () => {
 
     const source = await screen.findByLabelText("歌曲來源");
     expect(source).toHaveValue("");
-    expect(await screen.findByPlaceholderText("搜尋歌曲、歌手、專輯…")).toBeInTheDocument();
+    expect(await screen.findByRole("searchbox", { name: "搜尋歌曲" })).toBeInTheDocument();
     await screen.findByRole("option", { name: "KTV" });
     await user.selectOptions(source, "ktv");
 
@@ -409,8 +447,8 @@ describe("songs source selector", () => {
     expect(screen.queryByRole("button", { name: "只看重複" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "清理建議" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^重複歌曲$/ })).not.toBeInTheDocument();
-    expect(within(table).queryByRole("button", { name: /尋找相似歌曲/ })).not.toBeInTheDocument();
-    const findSimilar = screen.getByRole("button", { name: "尋找相似歌曲" });
+    expect(within(table).queryByRole("button", { name: /比對相似歌曲/ })).not.toBeInTheDocument();
+    const findSimilar = screen.getByRole("button", { name: "比對相似歌曲" });
     expect(screen.getByRole("button", { name: "重新整理" }).parentElement).toContainElement(findSimilar);
     await user.click(findSimilar);
     const dialog = await screen.findByRole("dialog", { name: "相似歌曲" });
@@ -441,7 +479,7 @@ describe("songs source selector", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(findSimilar).toHaveFocus());
     await user.selectOptions(source, "");
-    expect(screen.getByPlaceholderText("搜尋歌曲、歌手、專輯…")).toBeInTheDocument();
+    expect(screen.getByRole("searchbox", { name: "搜尋歌曲" })).toBeInTheDocument();
     expect(screen.queryByRole("table", { name: "KTV的歌曲" })).not.toBeInTheDocument();
   });
 
@@ -470,7 +508,7 @@ describe("songs source selector", () => {
     const user = userEvent.setup();
     render(<QueryClientProvider client={client}><App /></QueryClientProvider>);
 
-    await user.click(await screen.findByRole("button", { name: "尋找相似歌曲" }));
+    await user.click(await screen.findByRole("button", { name: "比對相似歌曲" }));
     const dialog = within(await screen.findByRole("dialog", { name: "相似歌曲" }));
     expect(await dialog.findByText("相似度 100%")).toBeInTheDocument();
     expect(dialog.getByText("ISRC 相同")).toBeInTheDocument();
@@ -585,7 +623,7 @@ describe("unplayable songs", () => {
       }
       if (path === "/api/playlists") return Response.json({ playlists: [] });
       if (path.startsWith("/api/search?")) return Response.json({ results: [replacement] });
-      if (init?.method === "POST" && typeof init.body === "string") {
+      if (path.startsWith("/api/tracks/") && init?.method === "POST" && typeof init.body === "string") {
         mutations.push({ path, ids: JSON.parse(init.body).ids });
         if (path === "/api/tracks/add") {
           tracks = [original, replacement];
@@ -666,7 +704,7 @@ describe("unplayable songs", () => {
     expect(versions[0]).toHaveTextContent("After the Rain");
     expect(versions[1]).toHaveTextContent("走过雨季 (Revisit)");
     expect(versions[2]).toHaveTextContent("發行資料相符");
-    expect(versions[2]).toHaveTextContent("曲目資料 98%");
+    await waitFor(() => expect(dialog.getAllByRole("listitem")[2]).toHaveTextContent("曲目資料 98%"));
     expect(versions[3]).toHaveTextContent("已收藏");
     expect(dialog.queryByText(/不相符的專輯/)).toBeNull();
     expect(dialog.queryByText("另一首歌")).toBeNull();
@@ -676,55 +714,63 @@ describe("unplayable songs", () => {
   });
 
   it("filters same-title replacements by the shared audio score and labels candidates without vectors", async () => {
-    const original = { ...saved, id: "audioSource", name: "深夜漫步", isrc: "TWABC2000100", isPlayable: false };
-    const high = { ...original, id: "audioHigh", album: "高分測試版", isrc: "TWABC2000101", isPlayable: true };
-    const low = { ...high, id: "audioLow", album: "低分測試版", isrc: "TWABC2000102" };
-    const missing = { ...high, id: "audioMissing", album: "缺少向量測試版", isrc: "TWABC2000103" };
-    const exact = { ...high, id: "audioIsrc", album: "相同 ISRC 測試版", isrc: original.isrc };
-    const store = createStore("stm-audio-index", "recordings");
-    const cached = [original, high, low].map((track, i): [string, unknown] => {
+    const original = { ...saved, id: "audioSource".padEnd(22, "0"), name: "深夜漫步", isrc: "TWABC2000100", isPlayable: false };
+    const high = { ...original, id: "audioHigh".padEnd(22, "0"), album: "高分測試版", isrc: "TWABC2000101", isPlayable: true };
+    const low = { ...high, id: "audioLow".padEnd(22, "0"), album: "低分測試版", isrc: "TWABC2000102" };
+    const missing = { ...high, id: "audioMissing".padEnd(22, "0"), album: "缺少向量測試版", isrc: "TWABC2000103" };
+    const exact = { ...high, id: "audioIsrc".padEnd(22, "0"), album: "相同 ISRC 測試版", isrc: original.isrc };
+    const vectors = [original, high, low].map((track, i) => {
       const cosine = [1, 0.99, 0.75][i]!;
-      const vector = new Float32Array(1280);
+      const vector = new Float32Array(CLAP_AUDIO_DIMENSIONS);
       vector[0] = cosine;
       vector[1] = Math.sqrt(1 - cosine * cosine);
-      return [`discogs-multi-bs64-1/audio-v1/${track.id}`, {
-        title: track.name, artist: track.artists[0], durationMs: track.durationMs, isrcs: [track.isrc], vector,
-      }];
+      return { id: track.id, vector: btoa(String.fromCharCode(...new Uint8Array(vector.buffer))) };
     });
-    await setMany(cached, store);
-    vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    let finishAudioLookup!: () => void;
+    const audioLookup = new Promise<void>(resolve => { finishAudioLookup = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
       if (path === "/api/status") return Response.json({ connected: true, user: "Tester", product: null });
       if (path === "/api/library") return Response.json({ tracks: [original], fetchedAt: "2026-11-18T00:00:00Z" });
       if (path === "/api/playlists") return Response.json({ playlists: [] });
       if (path.startsWith("/api/search?")) return Response.json({ results: [high, low, missing, exact] });
+      if (path === "/api/song-search/audio-vectors") {
+        const { ids } = ClapAudioVectorRequestSchema.parse(JSON.parse(String(init?.body)));
+        await audioLookup;
+        return Response.json({
+          space: CLAP_AUDIO_SPACE, revision: CLAP_AUDIO_REVISION, vectors: vectors.filter(row => ids.includes(row.id)),
+          missingIds: ids.filter(id => !vectors.some(row => row.id === id)), pendingIds: [], unavailableIds: [], retryAfterMs: 0,
+        });
+      }
       return new Response(null, { status: 404 });
     }));
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const user = userEvent.setup();
     render(<QueryClientProvider client={client}><App /></QueryClientProvider>);
 
+    await user.click(await screen.findByRole("button", { name: "失效歌曲 1" }));
+    await user.click(screen.getByRole("button", { name: "尋找替代" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "尋找替代版本" }));
     try {
-      await user.click(await screen.findByRole("button", { name: "失效歌曲 1" }));
-      await user.click(screen.getByRole("button", { name: "尋找替代" }));
-      const dialog = within(await screen.findByRole("dialog", { name: "尋找替代版本" }));
-      expect(await dialog.findByText("1 個音訊比對結果低於 90% 門檻。")).toBeInTheDocument();
-      const recommended = within(dialog.getByRole("list", { name: "達門檻的替代版本" }));
-      expect(recommended.getAllByRole("listitem")).toHaveLength(2);
-      expect(recommended.getByText("相似度 100%")).toBeInTheDocument();
-      expect(recommended.getByText("相似度 98.7%")).toBeInTheDocument();
-      expect(recommended.getByText("Discogs Multi")).toBeInTheDocument();
-      const pending = within(dialog.getByRole("list", { name: "待試聽的替代版本" }));
-      expect(pending.getByText("曲目資料 96%")).toBeInTheDocument();
-      expect(pending.getByRole("listitem")).toHaveTextContent("缺少向量測試版");
-      expect(dialog.queryByText(/低分測試版/)).toBeNull();
-
-      const threshold = dialog.getByRole("spinbutton", { name: "相似度門檻 (%)" });
-      await user.clear(threshold);
-      await user.type(threshold, "75");
-      await user.click(dialog.getByRole("button", { name: "套用門檻" }));
-      expect(recommended.getByText("相似度 77.1%")).toBeInTheDocument();
+      expect(await dialog.findByText("相似度 100%")).toBeVisible();
+      expect((await dialog.findAllByText("曲目資料 96%")).length).toBeGreaterThan(0);
     } finally {
-      await delMany(cached.map(([key]) => key), store);
+      finishAudioLookup();
     }
+    expect(await dialog.findByText("1 個音訊比對結果低於 90% 門檻。")).toBeInTheDocument();
+    const recommended = within(dialog.getByRole("list", { name: "達門檻的替代版本" }));
+    expect(recommended.getAllByRole("listitem")).toHaveLength(2);
+    expect(recommended.getByText("相似度 100%")).toBeInTheDocument();
+    expect(recommended.getByText("相似度 98.7%")).toBeInTheDocument();
+    expect(recommended.getByText("CLAP")).toBeInTheDocument();
+    const pending = within(dialog.getByRole("list", { name: "待試聽的替代版本" }));
+    expect(pending.getByText("曲目資料 96%")).toBeInTheDocument();
+    expect(pending.getByRole("listitem")).toHaveTextContent("缺少向量測試版");
+    expect(dialog.queryByText(/低分測試版/)).toBeNull();
+
+    const threshold = dialog.getByRole("spinbutton", { name: "相似度門檻 (%)" });
+    await user.clear(threshold);
+    await user.type(threshold, "75");
+    await user.click(dialog.getByRole("button", { name: "套用門檻" }));
+    expect(recommended.getByText("相似度 77.1%")).toBeInTheDocument();
   });
 });

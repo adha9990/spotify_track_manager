@@ -1,8 +1,10 @@
-import type { PlayTrackRequest } from "@stm/shared";
+import type { PlayTrackRequest, SemanticSearchMode } from "@stm/shared";
 import { useMemo, useState } from "react";
 import { HistoryPanel } from "./components/HistoryPanel";
+import { SearchModelSettings } from "./components/SearchModelSettings";
 import { PlaybackBar } from "./components/PlaybackBar";
 import { PlaylistView } from "./components/PlaylistView";
+import { SongSearchBar } from "./components/SongSearchBar";
 import { Badge, Button, Icon } from "./components/primitives";
 import { Tabs } from "./components/Tabs";
 import { Toolbar } from "./components/Toolbar";
@@ -12,6 +14,7 @@ import { useLibrary, useLogout, useStatus } from "./hooks/useLibrary";
 import { BrowserPlaybackProvider } from "./hooks/BrowserPlaybackProvider";
 import { followingTracks } from "./hooks/usePlayback";
 import { usePlaylist, usePlaylists } from "./hooks/usePlaylists";
+import { useSongTextSearch } from "./hooks/useSongTextSearch";
 import { prepareTracks, useVisibleTracks } from "./hooks/useVisibleTracks";
 import { formatDateTime } from "./lib/format";
 import { findUnplayableTracks } from "./lib/unplayable-tracks";
@@ -23,6 +26,7 @@ export default function App() {
   const logout = useLogout();
   const tab = useUi((s) => s.tab);
   const [playlistId, setPlaylistId] = useState("");
+  const [searchMode, setSearchMode] = useState<SemanticSearchMode>("all");
   const showSource = connected && tab === "songs";
   const playlists = usePlaylists(showSource);
   const playlist = playlists.data?.find(({ id }) => id === playlistId);
@@ -31,15 +35,30 @@ export default function App() {
   const library = useLibrary(connected && !viewingPlaylist);
 
   const tracks = useMemo(() => library.data?.tracks ?? [], [library.data]);
-  const prepared = useMemo(() => prepareTracks(tracks), [tracks]);
+  const sourceTracks = useMemo(() => viewingPlaylist
+    ? [...new Map(contents.data?.entries.map(({ track }) => [track.id, track])).values()] : tracks,
+  [viewingPlaylist, contents.data, tracks]);
+  const search = useUi((s) => s.search);
+  const setSearch = useUi((s) => s.setSearch);
+  const source = viewingPlaylist ? `playlist:${playlist.id}` : "library";
+  const listing = viewingPlaylist ? contents : library;
+  const lyrics = useSongTextSearch(showSource && listing.isSuccess && sourceTracks.length > 0 ? source : null,
+    listing.dataUpdatedAt, search, searchMode);
+  const prepared = useMemo(() => prepareTracks(sourceTracks), [sourceTracks]);
   const unplayable = useMemo(() => findUnplayableTracks(tracks), [tracks]);
-  const visible = useVisibleTracks(prepared); // hook — must run every render
+  const { tracks: visible, evidence } = useVisibleTracks(prepared, lyrics.matches, lyrics.semantic, searchMode);
+  const playlistEntries = useMemo(() => {
+    if (!contents.data || !search.trim()) return contents.data?.entries ?? [];
+    const rank = new Map(visible.map((track, i) => [track.id, i]));
+    return contents.data.entries.filter(({ track }) => rank.has(track.id))
+      .sort((a, b) => rank.get(a.track.id)! - rank.get(b.track.id)! || a.position - b.position);
+  }, [contents.data, search, visible]);
 
   const snap = library.data;
   const [historyOpen, setHistoryOpen] = useState(false);
   const firstTrack = useMemo<PlayTrackRequest | undefined>(() => {
     if (viewingPlaylist) {
-      const entry = contents.data?.entries.find(({ track }) => track.isPlayable);
+      const entry = playlistEntries.find(({ track }) => track.isPlayable);
       return entry && {
         id: entry.track.id, context: { type: "playlist", playlistId: playlist.id, position: entry.position },
       };
@@ -47,7 +66,7 @@ export default function App() {
     const index = visible.findIndex(({ isPlayable }) => isPlayable);
     const track = visible[index];
     return track && { id: track.id, context: followingTracks(visible, index) };
-  }, [contents.data, playlist, viewingPlaylist, visible]);
+  }, [playlistEntries, playlist, viewingPlaylist, visible]);
 
   const layout = (
     <div className="mx-auto flex h-dvh max-w-6xl flex-col px-4 pb-6 pt-6 sm:px-8 sm:pt-8">
@@ -65,8 +84,9 @@ export default function App() {
             user={status.data?.user ?? null}
             product={status.data?.product ?? null}
           />
-          {connected && (
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <SearchModelSettings />
+            {connected && <>
               <Button size="sm" variant="ghost" onClick={() => setHistoryOpen(true)}>
                 <Icon name="refresh" className="h-3.5 w-3.5" />
                 歷史
@@ -74,8 +94,8 @@ export default function App() {
               <Button size="sm" variant="ghost" disabled={logout.isPending} onClick={() => logout.mutate()}>
                 登出
               </Button>
-            </div>
-          )}
+            </>}
+          </div>
           {logout.isError && <p role="alert" className="text-sm text-red-700">登出失敗，請重試。</p>}
         </div>
       </header>
@@ -94,7 +114,7 @@ export default function App() {
               <span>歌曲來源</span>
               <select
                 value={playlist?.id ?? ""}
-                onChange={(event) => setPlaylistId(event.target.value)}
+                onChange={(event) => { setPlaylistId(event.target.value); setSearch(""); }}
                 className="max-w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-ink"
               >
                 <option value="">全部收藏</option>
@@ -110,10 +130,15 @@ export default function App() {
             )}
           </div>
         )}
+        {showSource && listing.isSuccess && (
+          <SongSearchBar source={playlist ?? { id: "", name: "全部收藏", itemCount: tracks.length }}
+            lyrics={lyrics} mode={searchMode} onModeChange={setSearchMode} empty={!sourceTracks.length} />
+        )}
         {!connected ? (
           <NotConnected loading={status.isPending} statusFailed={status.isError} />
         ) : viewingPlaylist ? (
-          <PlaylistView key={playlist.id} playlist={playlist} contents={contents} />
+          <PlaylistView key={playlist.id} playlist={playlist} contents={contents} visible={playlistEntries}
+            searching={Boolean(search.trim())} loadingSearch={lyrics.loading} evidence={evidence} />
         ) : library.isPending ? (
           <Centered>正在載入你的收藏…</Centered>
         ) : library.isError ? (
@@ -128,7 +153,7 @@ export default function App() {
             {tab === "songs" && (
               <>
                 <Toolbar visibleCount={visible.length} tracks={tracks} />
-                <TrackTable tracks={visible} />
+                <TrackTable tracks={visible} evidence={evidence} loadingSearch={lyrics.loading} />
               </>
             )}
             {tab === "unplayable" && (
